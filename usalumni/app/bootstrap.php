@@ -731,7 +731,15 @@ function drc_mailer_transport(): array
     ];
 }
 
-function drc_send_email_transport(string $toEmail, string $toName, string $subject, string $html, string $text, array $embeddedImages = []): array
+function drc_send_email_transport(
+    string $toEmail,
+    string $toName,
+    string $subject,
+    string $html,
+    string $text,
+    array $embeddedImages = [],
+    array $attachments = []
+): array
 {
     $transport = drc_mailer_transport();
     if (trim($transport['password']) === '') {
@@ -747,7 +755,7 @@ function drc_send_email_transport(string $toEmail, string $toName, string $subje
     foreach (array_unique($attempts) as $attemptEncryption) {
         $attemptTransport = $transport;
         $attemptTransport['encryption'] = $attemptEncryption;
-        $result = drc_send_email_transport_once($attemptTransport, $toEmail, $toName, $subject, $html, $text, $embeddedImages);
+        $result = drc_send_email_transport_once($attemptTransport, $toEmail, $toName, $subject, $html, $text, $embeddedImages, $attachments);
         if ($result['success'] === true) {
             return $result;
         }
@@ -757,7 +765,16 @@ function drc_send_email_transport(string $toEmail, string $toName, string $subje
     return ['success' => false, 'message' => $lastError];
 }
 
-function drc_send_email_transport_once(array $transport, string $toEmail, string $toName, string $subject, string $html, string $text, array $embeddedImages = []): array
+function drc_send_email_transport_once(
+    array $transport,
+    string $toEmail,
+    string $toName,
+    string $subject,
+    string $html,
+    string $text,
+    array $embeddedImages = [],
+    array $attachments = []
+): array
 {
     try {
         $mail = new \PHPMailer\PHPMailer\PHPMailer(true);
@@ -791,6 +808,15 @@ function drc_send_email_transport_once(array $transport, string $toEmail, string
             $name = (string) ($image['name'] ?? basename($path));
             $mime = (string) ($image['mime'] ?? 'image/png');
             $mail->addEmbeddedImage($path, $cid, $name, 'base64', $mime);
+        }
+        foreach ($attachments as $attachment) {
+            $path = (string) ($attachment['path'] ?? '');
+            if ($path === '' || !is_file($path) || !is_readable($path)) {
+                continue;
+            }
+
+            $name = (string) ($attachment['name'] ?? basename($path));
+            $mail->addAttachment($path, $name);
         }
         $mail->isHTML(true);
         $mail->Subject = $subject;

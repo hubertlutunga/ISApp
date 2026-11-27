@@ -13,6 +13,64 @@ $csrfToken = drc_ensure_csrf($csrfKey);
 $currentUser = drc_current_user();
 assert($currentUser !== null);
 
+function drc_uploaded_agenda_attachment(string $field): array
+{
+    $file = $_FILES[$field] ?? null;
+    if (!is_array($file)) {
+        return ['ok' => false, 'error' => 'Le fichier de l’agenda est requis.'];
+    }
+
+    $uploadError = (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE);
+    if ($uploadError !== UPLOAD_ERR_OK) {
+        return match ($uploadError) {
+            UPLOAD_ERR_NO_FILE => ['ok' => false, 'error' => 'Le fichier de l’agenda est requis.'],
+            UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => ['ok' => false, 'error' => 'Le fichier joint dépasse la taille maximale autorisée.'],
+            default => ['ok' => false, 'error' => 'Impossible de traiter le fichier joint.'],
+        };
+    }
+
+    $tmpPath = (string) ($file['tmp_name'] ?? '');
+    if ($tmpPath === '' || !is_uploaded_file($tmpPath) || !is_readable($tmpPath)) {
+        return ['ok' => false, 'error' => 'Le fichier joint est invalide.'];
+    }
+
+    $size = (int) ($file['size'] ?? 0);
+    if ($size <= 0) {
+        return ['ok' => false, 'error' => 'Le fichier joint est vide.'];
+    }
+    if ($size > 10 * 1024 * 1024) {
+        return ['ok' => false, 'error' => 'Le fichier joint dépasse la limite de 10 Mo.'];
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime = (string) $finfo->file($tmpPath);
+    $allowedMimes = [
+        'application/pdf',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.ms-excel',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.ms-powerpoint',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'text/plain',
+    ];
+    if (!in_array($mime, $allowedMimes, true)) {
+        return ['ok' => false, 'error' => 'Format de fichier non autorisé.'];
+    }
+
+    $name = preg_replace('/[^A-Za-z0-9._-]/', '_', (string) ($file['name'] ?? 'agenda')) ?? 'agenda';
+    $name = trim($name, '._-');
+    if ($name === '') {
+        $name = 'agenda';
+    }
+
+    return [
+        'ok' => true,
+        'path' => $tmpPath,
+        'name' => mb_substr($name, 0, 120, 'UTF-8'),
+    ];
+}
+
 $flash = '';
 $error = '';
 
@@ -64,10 +122,84 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['form_action'] ?? 
     }
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['form_action'] ?? '') === 'broadcast_agenda') {
+    if (!drc_validate_csrf($csrfKey, (string) ($_POST['csrf_token'] ?? ''))) {
+        $error = 'Session expirée.';
+    } else {
+        $subject = drc_clean_text((string) ($_POST['agenda_subject'] ?? ''), 255);
+        $message = drc_clean_multiline((string) ($_POST['agenda_message'] ?? ''), 6000);
+        $attachment = drc_uploaded_agenda_attachment('agenda_file');
+
+        if ($subject === '') {
+            $error = 'Veuillez saisir l’objet de diffusion.';
+        } elseif ($message === '') {
+            $error = 'Veuillez saisir le message de diffusion.';
+        } elseif (($attachment['ok'] ?? false) !== true) {
+            $error = (string) ($attachment['error'] ?? 'Le fichier joint est invalide.');
+        } else {
+            $selectedStmt = $pdo->query("SELECT id, full_name, email FROM drcalumni_applications WHERE status = 'selected' ORDER BY id ASC");
+            $selectedRecipients = $selectedStmt->fetchAll(PDO::FETCH_ASSOC);
+            if ($selectedRecipients === []) {
+                $error = 'Aucun candidat sélectionné à notifier.';
+            } else {
+                $sent = 0;
+                $failed = 0;
+                $firstError = '';
+                $html = drc_official_mail_html($subject, $message);
+                foreach ($selectedRecipients as $recipient) {
+                    $result = drc_send_email_transport(
+                        (string) $recipient['email'],
+                        (string) $recipient['full_name'],
+                        $subject,
+                        $html,
+                        $message,
+                        [],
+                        [[
+                            'path' => (string) $attachment['path'],
+                            'name' => (string) $attachment['name'],
+                        ]]
+                    );
+
+                    if ($result['success']) {
+                        $sent++;
+                    } else {
+                        $failed++;
+                        if ($firstError === '') {
+                            $firstError = (string) ($result['message'] ?? 'Erreur SMTP.');
+                        }
+                    }
+                }
+
+                drc_audit(
+                    $pdo,
+                    (int) $currentUser['id'],
+                    'agenda.broadcast',
+                    'settings',
+                    null,
+                    [
+                        'subject' => $subject,
+                        'recipients' => count($selectedRecipients),
+                        'sent' => $sent,
+                        'failed' => $failed,
+                        'attachment' => $attachment['name'],
+                    ]
+                );
+
+                $flash = "Diffusion agenda: {$sent} envoyé(s), {$failed} échec(s).";
+                if ($failed > 0) {
+                    $error = $flash . ($firstError !== '' ? " Détail: {$firstError}" : '');
+                    $flash = '';
+                }
+            }
+        }
+    }
+}
+
 $stats = [
     'emails_pending' => (int) $pdo->query("SELECT COUNT(*) FROM drcalumni_email_outbox WHERE status = 'pending'")->fetchColumn(),
     'emails_sent' => (int) $pdo->query("SELECT COUNT(*) FROM drcalumni_email_outbox WHERE status = 'sent'")->fetchColumn(),
     'emails_failed' => (int) $pdo->query("SELECT COUNT(*) FROM drcalumni_email_outbox WHERE status = 'failed'")->fetchColumn(),
+    'selected_count' => (int) $pdo->query("SELECT COUNT(*) FROM drcalumni_applications WHERE status = 'selected'")->fetchColumn(),
 ];
 $outboxRecent = $pdo->query('SELECT mail_type, recipient_email, status, attempts, queued_at, last_error FROM drcalumni_email_outbox ORDER BY id DESC LIMIT 20')->fetchAll(PDO::FETCH_ASSOC);
 
@@ -178,6 +310,28 @@ if ($error !== '') {
             <input type="hidden" name="form_action" value="process_emails">
             <input type="hidden" name="csrf_token" value="<?php echo drc_h($csrfToken); ?>">
             <button class="btn btn-primary" type="submit">Traiter la file d’e-mails</button>
+        </form>
+    </section>
+
+    <section class="card" style="margin-bottom:12px;">
+        <h3 style="margin-top:0;">Diffusion agenda aux sélectionnés</h3>
+        <p class="small" style="margin-top:0;">Destinataires ciblés: <?php echo $stats['selected_count']; ?> sélectionné(s).</p>
+        <form method="post" action="settings.php" enctype="multipart/form-data">
+            <input type="hidden" name="form_action" value="broadcast_agenda">
+            <input type="hidden" name="csrf_token" value="<?php echo drc_h($csrfToken); ?>">
+            <div class="field">
+                <label for="agenda_file">Fichier agenda</label>
+                <input id="agenda_file" name="agenda_file" type="file" required>
+            </div>
+            <div class="field">
+                <label for="agenda_subject">Objet</label>
+                <input id="agenda_subject" name="agenda_subject" type="text" maxlength="255" required>
+            </div>
+            <div class="field">
+                <label for="agenda_message">Message</label>
+                <textarea id="agenda_message" name="agenda_message" required></textarea>
+            </div>
+            <button class="btn btn-primary" type="submit">Diffuser</button>
         </form>
     </section>
 
